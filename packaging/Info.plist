@@ -4,7 +4,13 @@
 <dict>
 	<key>CFBundleIdentifier</key>
 	<string>com.sweepmac.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
 	<key>CFBundleName</key>
+	<string>SweepMac</string>
+	<key>CFBundleDisplayName</key>
 	<string>SweepMac</string>
 	<key>CFBundleExecutable</key>
 	<string>sweepmac</string>
@@ -18,6 +24,12 @@
 	<string>0.2.9</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>

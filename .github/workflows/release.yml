@@ -113,6 +113,22 @@ jobs:
         #   SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
         run: bash packaging/dmg.sh "$VER"
 
+      - name: Verify installed app is registered (drag-install check)
+        run: |
+          # Simulate the user's drag from the DMG into /Applications and check
+          # the app is a valid, discoverable bundle.
+          hdiutil attach "SweepMac-$VER.dmg" -nobrowse -mountpoint /tmp/sweepdmg
+          ls /tmp/sweepdmg
+          cp -R /tmp/sweepdmg/SweepMac.app /Applications/
+          hdiutil detach /tmp/sweepdmg
+          plutil -lint /Applications/SweepMac.app/Contents/Info.plist
+          codesign --verify --deep --strict --verbose=2 /Applications/SweepMac.app
+          LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          "$LSREG" -f /Applications/SweepMac.app
+          "$LSREG" -dump | grep -A3 -i "path:.*SweepMac.app" | head -20
+          mdimport /Applications/SweepMac.app || true
+          mdls -name kMDItemContentType -name kMDItemKind /Applications/SweepMac.app || true
+
       - name: Notarize and staple
         if: false # flip on once the Developer ID secrets above exist
         env:

@@ -17,6 +17,11 @@ case "$cmd" in
     rm -rf "/Applications/$APP_NAME"
     cp -R "$ROOT/$APP_NAME" "/Applications/$APP_NAME"
     xattr -dr com.apple.quarantine "/Applications/$APP_NAME" 2>/dev/null || true
+    # Register with Launch Services and ask Spotlight to index it, so it shows
+    # up in Launchpad, Spotlight and Raycast right away.
+    LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    "$LSREG" -f "/Applications/$APP_NAME" 2>/dev/null || true
+    mdimport "/Applications/$APP_NAME" 2>/dev/null || true
     echo "installed to /Applications/$APP_NAME"
     "$0" on
     ;;
