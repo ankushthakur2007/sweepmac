@@ -140,4 +140,39 @@ mod tests {
         assert!(is_ignored(Path::new("/x/y"), &set));
         let _ = std::fs::remove_file(&f);
     }
+
+    #[test]
+    fn trailing_slash_on_query_still_matches() {
+        let set: HashSet<String> = ["/a/b"].iter().map(|s| s.to_string()).collect();
+        assert!(is_ignored(Path::new("/a/b/"), &set));
+    }
+
+    #[test]
+    fn load_trims_whitespace_blank_lines_and_trailing_slashes() {
+        let f = tmp();
+        std::fs::write(&f, "  /a/b/  \n\n\t\n/c\n/c/\n").unwrap();
+        let set = load_from(&f);
+        let want: HashSet<String> = ["/a/b", "/c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(set, want);
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn empty_entry_never_ignores_everything() {
+        let set: HashSet<String> = ["".to_string()].into_iter().collect();
+        assert!(!is_ignored(Path::new("/anything"), &set));
+        let f = tmp();
+        add_to(&f, "   ").unwrap();
+        assert!(load_from(&f).is_empty(), "blank add is a no-op");
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn empty_set_saves_empty_file_and_creates_parent() {
+        let dir = tmp();
+        let f = dir.join("nested/ignored");
+        save_to(&f, &HashSet::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

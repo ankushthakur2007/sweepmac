@@ -1,6 +1,7 @@
 //! SweepMac core: scan → clean pipeline (mirrors CleanMyMac's
 //! KnowledgeBase → Tasks → Processor → FileRemover, minus the bloat).
 pub mod ignore;
+pub mod report;
 pub mod rules;
 pub mod snapshot;
 
@@ -234,5 +235,79 @@ mod tests {
         fs::write(root.join("sub/a.bin"), vec![0u8; 100]).unwrap();
         assert!(dir_allocated_size(&root, 6) >= 100);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- clean path ----
+    // These only use paths that don't exist, so nothing reaches the real Trash.
+
+    #[test]
+    fn trash_paths_empty_is_noop() {
+        let r = trash_paths(&[]);
+        assert_eq!(r.removed, 0);
+        assert!(r.errors.is_empty() && r.failed.is_empty());
+    }
+
+    #[test]
+    fn trash_paths_reports_each_missing_path_as_failed() {
+        let base = std::env::temp_dir().join(format!("sweep-trash-missing-{}", std::process::id()));
+        let paths = vec![base.join("a"), base.join("b")];
+        let r = trash_paths(&paths);
+        assert_eq!(r.removed, 0);
+        assert_eq!(
+            r.failed, paths,
+            "every unmoved path is listed so the UI keeps its row"
+        );
+        assert_eq!(r.errors.len(), 2);
+        assert!(
+            r.errors[0].contains("sweep-trash-missing"),
+            "error names the path"
+        );
+        assert!(!base.exists(), "nothing created");
+    }
+
+    #[test]
+    fn new_items_are_selected_and_unselected_helper_is_opt_in() {
+        let a = JunkItem::new(PathBuf::from("/x"), 5, "Cat");
+        assert!(a.selected && a.selectable);
+        let b = unselected(PathBuf::from("/y"), 5, "Cat");
+        assert!(!b.selected && b.selectable);
+        assert_eq!((b.size, b.category.as_str()), (5, "Cat"));
+    }
+
+    #[test]
+    fn fmt_bytes_units() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(fmt_bytes(u64::MAX), "16777216.0 TB", "caps at TB");
+    }
+
+    #[test]
+    fn dir_size_respects_depth_and_missing_dir() {
+        let root = std::env::temp_dir().join(format!("sweep-dirsize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("top"), vec![0u8; 10]).unwrap();
+        fs::write(root.join("a/b/deep"), vec![0u8; 100]).unwrap();
+        assert_eq!(dir_size(&root, 6), 110);
+        assert_eq!(
+            dir_size(&root, 1),
+            10,
+            "depth-limited walk skips deep files"
+        );
+        assert_eq!(dir_size(&root.join("nope"), 6), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_status_labels() {
+        assert_eq!(ScanStatus::Complete.to_string(), "Scan complete");
+        assert_eq!(ScanStatus::Cancelled.to_string(), "Cancelled");
+        assert_eq!(
+            ScanStatus::LimitedByPermissions.to_string(),
+            "Limited by permissions"
+        );
     }
 }
