@@ -117,6 +117,8 @@ enum Row {
 struct ModulePage {
     items: Vec<JunkItem>,
     rows: Vec<Row>,
+    /// Item index shown in the detail panel.
+    focus: Option<usize>,
     /// (item count, total bytes) the rows were built from.
     rows_key: (usize, u64),
     busy: bool,
@@ -509,7 +511,8 @@ impl SweepApp {
         // Auto-starts once per session when protection isn't ready — the user
         // should never have to touch a terminal.
         if route == Route::Protection {
-            ui.add_space(4.0);
+            card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(cached_clam_status()).strong());
                 let running = self.page_mut().setup_rx.is_some();
@@ -570,7 +573,7 @@ impl SweepApp {
             for line in log {
                 ui.label(egui::RichText::new(line).small().weak());
             }
-            ui.add_space(4.0);
+            });
         }
         ui.add_space(8.0);
 
@@ -688,7 +691,22 @@ impl SweepApp {
         // Only the visible rows are laid out, so 50k results cost the same as 50.
         let mut ignored_drop: Vec<usize> = Vec::new();
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
-        let ModulePage { items, rows, .. } = page;
+        // Detail of the clicked row, pinned under the list.
+        if let Some(item) = page.focus.and_then(|k| page.items.get(k)) {
+            let (path, size, cat) = (item.path.clone(), item.size, item.category.clone());
+            egui::TopBottomPanel::bottom("detail")
+                .frame(card_frame(ui))
+                .show_inside(ui, |ui| {
+                    ui.label(egui::RichText::new(path.display().to_string()).strong());
+                    ui.label(
+                        egui::RichText::new(format!("{} · {cat}", fmt_bytes(size))).weak(),
+                    );
+                    if ui.button("Show in Finder").clicked() {
+                        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                    }
+                });
+        }
+        let ModulePage { items, rows, focus, .. } = page;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
             ui,
             row_h,
@@ -725,9 +743,13 @@ impl SweepApp {
                                 ui.label(
                                     egui::RichText::new(fmt_bytes(item.size)).monospace().weak(),
                                 );
-                                ui.add(
-                                    egui::Label::new(item.path.display().to_string()).truncate(),
-                                );
+                                let on = *focus == Some(*k);
+                                if ui
+                                    .selectable_label(on, item.path.display().to_string())
+                                    .clicked()
+                                {
+                                    *focus = Some(*k);
+                                }
                             });
                         }
                     }
@@ -871,30 +893,35 @@ impl SweepApp {
     }
 
     fn render_welcome(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Welcome to SweepMac");
+        ui.label(egui::RichText::new("Welcome to SweepMac").size(28.0).strong());
         ui.label(
             egui::RichText::new(
-                "A Mac cleaner that moves things to Trash — nothing is deleted outright.",
+                "A Mac cleaner that moves things to Trash. Nothing is deleted outright.",
             )
             .weak(),
         );
-        ui.add_space(8.0);
-        ui.label("• Reclaim space: caches, logs, leftover app data, old downloads.");
-        ui.label("• Stay private: browser histories and cookies (close browsers first).");
-        ui.label(
-            "• Stay safe: startup and protection areas are audit-first, reversible where possible.",
-        );
-        ui.add_space(8.0);
-        ui.strong("Permissions");
-        ui.label("Privacy and system caches need Full Disk Access (FDA). Without it, those scans return less.");
-        ui.label(format!(
-            "Full Disk Access: {}",
-            if cached5("fda", fda_granted) {
-                "granted"
-            } else {
-                "limited"
-            }
-        ));
+        ui.add_space(14.0);
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("What it does").size(17.0).strong());
+            ui.label("Reclaim space: caches, logs, leftover app data, old downloads.");
+            ui.label("Stay private: browser histories and cookies (close browsers first).");
+            ui.label("Stay safe: startup and protection areas are audit-first and reversible where possible.");
+        });
+        ui.add_space(12.0);
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Permissions").size(17.0).strong());
+            ui.label("Privacy and system caches need Full Disk Access. Without it, those scans return less.");
+            ui.label(
+                egui::RichText::new(format!(
+                    "Full Disk Access: {}",
+                    if cached5("fda", fda_granted) { "granted" } else { "limited" }
+                ))
+                .strong(),
+            );
+        });
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
             if ui.button("Open System Settings").clicked() {
                 let _ = std::process::Command::new("open")
@@ -902,7 +929,7 @@ impl SweepApp {
                     .spawn();
             }
             if ui
-                .add(egui::Button::new("Get started").fill(ACCENT))
+                .add(primary_button("Get started"))
                 .clicked()
             {
                 let f = onboarded_file();
