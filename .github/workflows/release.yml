@@ -1,32 +1,72 @@
-# Builds SweepMac.app + SweepMac-<ver>.dmg when a version tag (v0.2.9, ...) is
-# pushed, and attaches the DMG to a *draft* GitHub release. Drafts are not
+# Builds SweepMac.app + SweepMac-<ver>.dmg and attaches the DMG to a *draft* GitHub release. Drafts are not
 # returned by /releases/latest, so the in-app updater ignores the release until
 # you edit the notes and press Publish.
 #
+# It runs when a version tag (v0.2.9, ...) is pushed, and also automatically
+# when a push to master changes the version in packaging/Info.plist or
+# crates/sweep-shell/Cargo.toml and that version has no tag yet: the workflow
+# then creates the tag itself. It can also be started by hand from the Actions
+# tab ("Run workflow") to release the version currently on master.
+#
 # Release steps:
-#   1. Bump packaging/Info.plist (both version keys) and crates/sweep-shell/Cargo.toml.
-#   2. Commit, then: git tag v0.2.9 && git push origin v0.2.9
-#   3. Review the draft release on GitHub, write notes, publish.
+#   1. Bump packaging/Info.plist (both version keys), crates/sweep-shell/Cargo.toml
+#      and Cargo.lock, and push to master. (Or tag by hand: git tag v0.2.9 && git push origin v0.2.9)
+#   2. Review the draft release on GitHub, write notes, publish.
 name: Release
 
 on:
   push:
     tags: ["v*.*.*"]
+    branches: [master]
+    paths:
+      - packaging/Info.plist
+      - crates/sweep-shell/Cargo.toml
+      - .github/workflows/release.yml
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      build: ${{ steps.t.outputs.build }}
+      create_tag: ${{ steps.t.outputs.create_tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: t
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/sweep-shell/Cargo.toml | head -1)
+          TAG="v$VER"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "create_tag=true" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists; nothing to release."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   dmg:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     # Apple Silicon runner: the build is arm64, matching the published DMGs.
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
 
@@ -106,8 +146,14 @@ jobs:
       - name: Attach to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          CREATE_TAG: ${{ needs.prepare.outputs.create_tag }}
         run: |
           DMG="SweepMac-$VER.dmg"
+          if [ "$CREATE_TAG" = "true" ] && ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            # Tags pushed with GITHUB_TOKEN do not trigger this workflow again.
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Release already made by hand: replace the asset, keep its notes.
             gh release upload "$TAG" "$DMG" --clobber
