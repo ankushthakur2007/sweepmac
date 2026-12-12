@@ -19,6 +19,8 @@ pub const FEED: Option<&str> =
 pub struct Release {
     pub version: String,
     pub url: String,
+    /// Direct download URL of the release's .dmg asset, if it has one.
+    pub dmg_url: Option<String>,
 }
 
 pub fn check(endpoint: &str) -> Result<Option<Release>, String> {
@@ -45,7 +47,8 @@ pub fn check(endpoint: &str) -> Result<Option<Release>, String> {
     })?;
     let url = extract(&body, "html_url").ok_or("malformed response: missing \"html_url\"")?;
     if cmp_version(&version, CURRENT) > 0 {
-        Ok(Some(Release { version, url }))
+        let dmg_url = find_dmg_url(&body);
+        Ok(Some(Release { version, url, dmg_url }))
     } else {
         Ok(None)
     }
@@ -69,6 +72,112 @@ fn cmp_version(a: &str, b: &str) -> i32 {
         }
     }
     0
+}
+
+/// First `browser_download_url` in the payload that points at a .dmg.
+fn find_dmg_url(body: &str) -> Option<String> {
+    let mut rest = body;
+    while let Some(i) = rest.find("\"browser_download_url\"") {
+        rest = &rest[i..];
+        if let Some(u) = extract(rest, "browser_download_url") {
+            if u.starts_with("https://") && u.ends_with(".dmg") {
+                return Some(u);
+            }
+        }
+        rest = &rest["\"browser_download_url\"".len()..];
+    }
+    None
+}
+
+/// Path of the running .app bundle, if we are launched from one.
+pub fn app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    // <bundle>.app/Contents/MacOS/<exe>
+    let bundle = exe.parent()?.parent()?.parent()?.to_path_buf();
+    (bundle.extension()? == "app").then_some(bundle)
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        Err(format!(
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Download the release DMG, extract the new SweepMac.app next to the
+/// current bundle, then start a detached helper that waits for this process
+/// to exit, swaps the bundles and relaunches. The caller must exit the app
+/// right after this returns Ok.
+pub fn download_and_stage(dmg_url: &str) -> Result<(), String> {
+    let bundle = app_bundle().ok_or("not running from an .app bundle")?;
+    let parent = bundle.parent().ok_or("bad bundle path")?;
+    // The swap needs write access to the install folder.
+    let probe = parent.join(".sweepmac-write-test");
+    std::fs::write(&probe, b"").map_err(|_| "install folder is not writable".to_string())?;
+    let _ = std::fs::remove_file(&probe);
+
+    let work = std::env::temp_dir().join(format!("sweepmac-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let dmg = work.join("update.dmg");
+    let mnt = work.join("mnt");
+    std::fs::create_dir_all(&mnt).map_err(|e| e.to_string())?;
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+    run(
+        "/usr/bin/curl",
+        &["-fsSL", "--max-time", "600", "-o", &s(&dmg), dmg_url],
+    )
+    .map_err(|e| format!("download failed: {e}"))?;
+    run(
+        "/usr/bin/hdiutil",
+        &["attach", &s(&dmg), "-nobrowse", "-readonly", "-mountpoint", &s(&mnt)],
+    )?;
+    // New bundle goes beside the old one (same volume => atomic rename later).
+    let staged = parent.join(".SweepMac-update.app");
+    let _ = std::fs::remove_dir_all(&staged);
+    let copy = run(
+        "/usr/bin/ditto",
+        &[&s(&mnt.join("SweepMac.app")), &s(&staged)],
+    );
+    let _ = run("/usr/bin/hdiutil", &["detach", &s(&mnt), "-force"]);
+    copy.map_err(|e| format!("could not extract update: {e}"))?;
+    let _ = run("/usr/bin/xattr", &["-cr", &s(&staged)]);
+    if !staged.join("Contents/MacOS").is_dir() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("downloaded update is not a valid app".into());
+    }
+
+    // Detached swap: wait for us to quit, move old aside, move new in,
+    // relaunch; restore the old bundle if the move fails.
+    let script = r#"
+while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+OLD="$2"; NEW="$3"; BAK="$2.old-update"
+rm -rf "$BAK"
+mv "$OLD" "$BAK" && mv "$NEW" "$OLD" || { [ -d "$BAK" ] && [ ! -d "$OLD" ] && mv "$BAK" "$OLD"; }
+rm -rf "$BAK" "$4"
+/usr/bin/open "$OLD"
+"#;
+    Command::new("/bin/sh")
+        .args(["-c", script, "sweep-update"])
+        .arg(std::process::id().to_string())
+        .arg(&bundle)
+        .arg(&staged)
+        .arg(&work)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start installer: {e}"))?;
+    Ok(())
 }
 
 /// Extract the string value for a top-level `"key": "value"` pair.
@@ -140,6 +249,19 @@ mod tests {
         let r = check(&url).unwrap().expect("expected Some");
         assert_eq!(r.version, "v9.9.9");
         assert_eq!(r.url, "https://github.com/u/r/releases/tag/v9.9.9");
+        assert!(r.dmg_url.is_none());
+    }
+
+    #[test]
+    fn dmg_asset_is_found() {
+        let url = gh_response(
+            r#"{"html_url":"https://github.com/u/r/releases/tag/v9.9.9","tag_name":"v9.9.9","assets":[{"browser_download_url":"https://github.com/u/r/releases/download/v9.9.9/SweepMac-9.9.9.dmg.sha256"},{"browser_download_url":"https://github.com/u/r/releases/download/v9.9.9/SweepMac-9.9.9.dmg"}]}"#,
+        );
+        let r = check(&url).unwrap().expect("Some");
+        assert_eq!(
+            r.dmg_url.as_deref(),
+            Some("https://github.com/u/r/releases/download/v9.9.9/SweepMac-9.9.9.dmg")
+        );
     }
 
     #[test]

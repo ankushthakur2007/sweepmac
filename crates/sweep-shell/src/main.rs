@@ -1135,16 +1135,38 @@ impl SweepApp {
                 if let Some(feed) = updater::FEED {
                     if ui.small_button("Check for updates").clicked() && !self.update_busy {
                         self.update_busy = true;
-                        self.update_msg = Some("Checking…".into());
+                        self.update_msg = Some("Checking, then downloading if an update exists…".into());
                         let ctx2 = ctx.clone();
                         thread::spawn(move || {
                             let msg = match updater::check(feed) {
                                 Ok(Some(r)) => {
-                                    // Standard behavior: hand the user the release page.
-                                    let _ = std::process::Command::new("/usr/bin/open")
-                                        .arg(&r.url)
-                                        .spawn();
-                                    format!("Update {} available — release page opened.", r.version)
+                                    // Download, stage, then quit so the helper can swap
+                                    // the bundle and relaunch. Falls back to the release
+                                    // page if an in-place install isn't possible.
+                                    let fallback = |why: String| {
+                                        let _ = std::process::Command::new("/usr/bin/open")
+                                            .arg(&r.url)
+                                            .spawn();
+                                        format!(
+                                            "Update {} available — couldn't install in place ({why}); release page opened.",
+                                            r.version
+                                        )
+                                    };
+                                    match &r.dmg_url {
+                                        Some(d) => match updater::download_and_stage(d) {
+                                            Ok(()) => {
+                                                UPDATE_RESULT.lock().unwrap().replace(format!(
+                                                    "Updated to {} — restarting…",
+                                                    r.version
+                                                ));
+                                                ctx2.request_repaint();
+                                                thread::sleep(std::time::Duration::from_millis(800));
+                                                std::process::exit(0);
+                                            }
+                                            Err(e) => fallback(e),
+                                        },
+                                        None => fallback("no DMG attached".into()),
+                                    }
                                 }
                                 Ok(None) => "You're up to date.".into(),
                                 Err(e) => format!("Update check failed: {e}"),
