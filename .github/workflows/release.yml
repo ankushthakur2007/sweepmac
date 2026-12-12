@@ -1,0 +1,122 @@
+# Builds SweepMac.app + SweepMac-<ver>.dmg when a version tag (v0.2.9, ...) is
+# pushed, and attaches the DMG to a *draft* GitHub release. Drafts are not
+# returned by /releases/latest, so the in-app updater ignores the release until
+# you edit the notes and press Publish.
+#
+# Release steps:
+#   1. Bump packaging/Info.plist (both version keys) and crates/sweep-shell/Cargo.toml.
+#   2. Commit, then: git tag v0.2.9 && git push origin v0.2.9
+#   3. Review the draft release on GitHub, write notes, publish.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  dmg:
+    # Apple Silicon runner: the build is arm64, matching the published DMGs.
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check tag matches app version
+        run: |
+          VER="${TAG#v}"
+          PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" packaging/Info.plist)
+          PLIST_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" packaging/Info.plist)
+          CARGO_VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/sweep-shell/Cargo.toml | head -1)
+          echo "tag=$VER plist=$PLIST_VER/$PLIST_BUILD cargo=$CARGO_VER"
+          if [ "$VER" != "$PLIST_VER" ] || [ "$VER" != "$PLIST_BUILD" ] || [ "$VER" != "$CARGO_VER" ]; then
+            echo "::error::Tag $TAG does not match Info.plist ($PLIST_VER/$PLIST_BUILD) and sweep-shell Cargo.toml ($CARGO_VER). Bump them before tagging."
+            exit 1
+          fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      # -- Signing ---------------------------------------------------------
+      # Today: ad-hoc (SIGN_IDENTITY unset, so bundle.sh runs `codesign -s -`).
+      # To notarize later (needs a paid Apple Developer ID, see
+      # packaging/NOTARIZE.md):
+      #   a. Add repo secrets: DEVELOPER_ID_P12 (base64 .p12), DEVELOPER_ID_P12_PASSWORD,
+      #      SIGN_IDENTITY ("Developer ID Application: <Name> (<TEAMID>)"),
+      #      APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD.
+      #   b. Add a step here that imports the .p12 into a temporary keychain.
+      #   c. Uncomment SIGN_IDENTITY on the build step; bundle.sh then signs
+      #      with the hardened runtime and a secure timestamp.
+      #   d. Change `if: false` on "Notarize and staple" to `if: true`.
+      - name: Build .app and DMG
+        # env:
+        #   SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+        run: bash packaging/dmg.sh "$VER"
+
+      - name: Notarize and staple
+        if: false # flip on once the Developer ID secrets above exist
+        env:
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          DMG="SweepMac-$VER.dmg"
+          codesign -s "$SIGN_IDENTITY" --force --timestamp "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$DMG"
+          spctl -a -vvv -t open --context context:primary-signature "$DMG"
+
+      - name: Checksum
+        run: |
+          DMG="SweepMac-$VER.dmg"
+          codesign -dv SweepMac.app 2>&1 | grep -E "Signature|Identifier" || true
+          SHA=$(shasum -a 256 "$DMG" | awk '{print $1}')
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+          echo "$SHA  $DMG" | tee "$DMG.sha256"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: SweepMac-${{ env.VER }}
+          path: |
+            SweepMac-${{ env.VER }}.dmg
+            SweepMac-${{ env.VER }}.dmg.sha256
+
+      - name: Attach to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DMG="SweepMac-$VER.dmg"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Release already made by hand: replace the asset, keep its notes.
+            gh release upload "$TAG" "$DMG" --clobber
+          else
+            printf '%s\n\n%s\n\n%s\n' \
+              "_Write release notes, then publish._" \
+              "SHA256: $SHA" \
+              "Ad-hoc signed, not notarized. On first launch, right-click SweepMac and choose Open." \
+              > notes.md
+            gh release create "$TAG" "$DMG" --draft --verify-tag \
+              --title "SweepMac $TAG" --notes-file notes.md
+          fi
