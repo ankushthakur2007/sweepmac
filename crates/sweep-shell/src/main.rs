@@ -16,6 +16,42 @@ mod updater;
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(10, 132, 255);
 
+fn primary_button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.to_owned()).strong().color(egui::Color32::WHITE))
+        .fill(ACCENT)
+        .min_size(egui::vec2(120.0, 34.0))
+}
+
+/// Bordered panel used for the hero and module cards.
+fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(16))
+}
+
+/// One look for the app: system light/dark, one accent, roomy spacing, and no
+/// animation anywhere (state changes are instant).
+fn apply_theme(ctx: &egui::Context) {
+    ctx.style_mut(|s| {
+        s.animation_time = 0.0;
+        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.visuals.selection.bg_fill = ACCENT;
+        let r = egui::CornerRadius::same(7);
+        s.visuals.widgets.noninteractive.corner_radius = r;
+        s.visuals.widgets.inactive.corner_radius = r;
+        s.visuals.widgets.hovered.corner_radius = r;
+        s.visuals.widgets.active.corner_radius = r;
+        use egui::{FontId, TextStyle};
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+        s.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
+    });
+}
+
 /// Latest update-check outcome, written by the checker thread.
 static UPDATE_RESULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -71,9 +107,18 @@ enum WorkerMsg {
     Cleaned(sweep_core::CleanResult),
 }
 
+/// One line of the flattened result list: category header or item index.
+enum Row {
+    Head(String, usize, u64),
+    Item(usize),
+}
+
 #[derive(Default)]
 struct ModulePage {
     items: Vec<JunkItem>,
+    rows: Vec<Row>,
+    /// (item count, total bytes) the rows were built from.
+    rows_key: (usize, u64),
     busy: bool,
     progress: Progress,
     status: String,
@@ -84,6 +129,21 @@ struct ModulePage {
 }
 
 impl ModulePage {
+    /// Rebuild the flattened list only when the items changed, not every frame.
+    fn refresh_rows(&mut self) {
+        let key = (self.items.len(), self.items.iter().map(|i| i.size).sum::<u64>());
+        if key == self.rows_key && (self.items.is_empty() == self.rows.is_empty()) {
+            return;
+        }
+        self.rows_key = key;
+        self.rows.clear();
+        for (cat, idxs) in report::group_by_category(&self.items) {
+            let sub: u64 = idxs.iter().map(|&k| self.items[k].size).sum();
+            self.rows.push(Row::Head(cat, idxs.len(), sub));
+            self.rows.extend(idxs.into_iter().map(Row::Item));
+        }
+    }
+
     fn pump(&mut self) {
         let mut saw_terminal = false;
         if let Some(rx) = &self.rx {
@@ -172,23 +232,42 @@ impl ModulePage {
             let mut all = Vec::new();
             let mut incomplete_reason: Option<String> = None;
             let mut permission_errors: u64 = 0;
-            for s in &scanners {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    incomplete_reason =
-                        Some(report::join_reason(incomplete_reason, "Cancelled".into()));
-                    break;
-                }
-                let tag = s.name().to_string();
-                let cancel = cancel.clone();
-                let outcome = s.scan(
-                    &|p| {
-                        let _ = tx.send(WorkerMsg::Progress(Progress {
-                            label: format!("{tag}: {}", p.label),
-                            ..p
-                        }));
-                    },
-                    &|| cancel.load(std::sync::atomic::Ordering::SeqCst),
-                );
+            // Scanners are independent and mostly wait on disk: run them
+            // side by side at background priority (efficiency cores), then
+            // merge in their original order so results stay stable.
+            let outcomes: Vec<sweep_core::ScanOutcome> = thread::scope(|scope| {
+                let handles: Vec<_> = scanners
+                    .into_iter()
+                    .map(|s| {
+                        let tx = tx.clone();
+                        let cancel = cancel.clone();
+                        scope.spawn(move || {
+                            sweep_core::background_thread();
+                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                return sweep_core::ScanOutcome {
+                                    items: Vec::new(),
+                                    incomplete: Some("Cancelled".into()),
+                                };
+                            }
+                            let tag = s.name().to_string();
+                            s.scan(
+                                &|p| {
+                                    let _ = tx.send(WorkerMsg::Progress(Progress {
+                                        label: format!("{tag}: {}", p.label),
+                                        ..p
+                                    }));
+                                },
+                                &|| cancel.load(std::sync::atomic::Ordering::SeqCst),
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for outcome in outcomes {
                 for item in outcome.items {
                     all.push(item);
                 }
@@ -422,8 +501,10 @@ impl SweepApp {
 
     fn render_page(&mut self, ui: &mut egui::Ui, title: &str, blurb: &str) {
         let route = self.route;
-        ui.heading(title);
+        ui.label(egui::RichText::new(title).size(28.0).strong());
+        ui.add_space(2.0);
         ui.label(egui::RichText::new(blurb).weak());
+        ui.add_space(10.0);
         // First-run protection setup banner (Protection page only).
         // Auto-starts once per session when protection isn't ready — the user
         // should never have to touch a terminal.
@@ -496,7 +577,7 @@ impl SweepApp {
         // Actions row.
         let busy = self.page_mut().busy;
         ui.horizontal(|ui| {
-            let scan = ui.add_enabled(!busy, egui::Button::new("Scan").fill(ACCENT));
+            let scan = ui.add_enabled(!busy, primary_button("Scan"));
             if scan.clicked() {
                 self.page_mut().scan(route.scanners());
             }
@@ -508,9 +589,14 @@ impl SweepApp {
             let clean_btn = ui.add_enabled(
                 !busy && has_sel && cleanable,
                 egui::Button::new(
-                    egui::RichText::new("Clean selected")
-                        .color(egui::Color32::from_rgb(200, 40, 40)),
-                ),
+                    egui::RichText::new(if route == Route::Performance {
+                        "Disable selected"
+                    } else {
+                        "Move selected to Trash"
+                    })
+                    .color(egui::Color32::from_rgb(220, 60, 60)),
+                )
+                .min_size(egui::vec2(0.0, 30.0)),
             );
             if clean_btn.clicked() {
                 let disabler = match route {
@@ -550,9 +636,6 @@ impl SweepApp {
                     }
                 }
             }
-            if busy {
-                ui.spinner();
-            }
             let cancel_btn = ui.add_enabled(busy, egui::Button::new("Cancel"));
             if cancel_btn.clicked() {
                 self.page_mut()
@@ -574,14 +657,14 @@ impl SweepApp {
             }
             ui.label(egui::RichText::new(&page.status).weak());
         }
-        ui.separator();
+        ui.add_space(6.0);
 
         // Selection summary + select all/none.
         {
             let page = self.page_mut();
             let sel: u64 = report::selected_bytes(&page.items);
             ui.horizontal(|ui| {
-                ui.strong(format!("Selected: {}", fmt_bytes(sel)));
+                ui.label(egui::RichText::new(format!("Selected {}", fmt_bytes(sel))).strong());
                 if ui.small_button("All").clicked() {
                     report::select_all(&mut page.items);
                 }
@@ -592,44 +675,65 @@ impl SweepApp {
         }
         ui.add_space(4.0);
 
-        // Grouped list: category header + subtotal, rows with right-aligned sizes.
-        let groups: BTreeMap<String, Vec<usize>> =
-            report::group_by_category(&self.page_mut().items);
-        if groups.is_empty() && !self.page_mut().busy {
-            ui.label(egui::RichText::new(
-                "Nothing here yet. Press Scan — results appear grouped by source, biggest first.",
-            ).weak());
+        let page = self.page_mut();
+        page.refresh_rows();
+        if page.rows.is_empty() && !page.busy {
+            ui.label(
+                egui::RichText::new(
+                    "Nothing here yet. Press Scan. Results are grouped by source, biggest first.",
+                )
+                .weak(),
+            );
         }
+        // Only the visible rows are laid out, so 50k results cost the same as 50.
         let mut ignored_drop: Vec<usize> = Vec::new();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (cat, idxs) in &groups {
-                let sub: u64 = idxs.iter().map(|&k| self.page_mut().items[k].size).sum();
-                ui.horizontal(|ui| {
-                    ui.strong(cat.as_str());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(fmt_bytes(sub));
-                    });
-                });
-                for &k in idxs {
-                    let page = self.page_mut();
-                    let item = &mut page.items[k];
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(
-                            item.selectable,
-                            egui::Checkbox::new(&mut item.selected, ""),
-                        );
-                        ui.monospace(fmt_bytes(item.size));
-                        ui.label(item.path.display().to_string());
-                        if ui.small_button("Ignore").clicked() {
-                            let _ = ignore::add(&item.path.display().to_string());
-                            item.selected = false;
-                            ignored_drop.push(k);
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
+        let ModulePage { items, rows, .. } = page;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+            ui,
+            row_h,
+            rows.len(),
+            |ui, range| {
+                for r in range {
+                    match &rows[r] {
+                        Row::Head(cat, n, sub) => {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(cat.as_str()).strong());
+                                ui.label(egui::RichText::new(format!("{n}")).weak());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(egui::RichText::new(fmt_bytes(*sub)).strong());
+                                    },
+                                );
+                            });
                         }
-                    });
+                        Row::Item(k) => {
+                            let Some(item) = items.get_mut(*k) else {
+                                continue;
+                            };
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    item.selectable,
+                                    egui::Checkbox::new(&mut item.selected, ""),
+                                );
+                                if ui.small_button("Ignore").clicked() {
+                                    let _ = ignore::add(&item.path.display().to_string());
+                                    item.selected = false;
+                                    ignored_drop.push(*k);
+                                }
+                                ui.label(
+                                    egui::RichText::new(fmt_bytes(item.size)).monospace().weak(),
+                                );
+                                ui.add(
+                                    egui::Label::new(item.path.display().to_string()).truncate(),
+                                );
+                            });
+                        }
+                    }
                 }
-                ui.add_space(6.0);
-            }
-        });
+            },
+        );
         // Drop ignored rows (persisted above); descending keeps indices valid.
         report::remove_rows(&mut self.page_mut().items, ignored_drop);
     }
@@ -662,6 +766,7 @@ impl SweepApp {
             page_cancels.insert(key, page.cancel.clone());
         }
         thread::spawn(move || {
+            sweep_core::background_thread();
             for (route, _, _) in Route::meta() {
                 if matches!(route, Route::SmartCare | Route::Welcome | Route::Protection) {
                     continue;
@@ -687,48 +792,81 @@ impl SweepApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Smart Care");
-        ui.label(egui::RichText::new("All systems at a glance").weak());
-        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Smart Care").size(28.0).strong());
+        ui.add_space(14.0);
         let (n, bytes): (usize, u64) = self
             .totals
             .values()
             .fold((0, 0), |(c, b), (cc, bb)| (c + cc, b + bb));
-        if self.totals.is_empty() {
-            ui.label("Not scanned yet — press Scan all for a full checkup.");
-        } else {
-            ui.label(format!("{} items · {} reclaimable", n, fmt_bytes(bytes)));
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let any_busy = self.bulk_busy || self.pages.values().any(|p| p.busy);
-            let btn = ui.add_enabled(!any_busy, egui::Button::new("Scan all").fill(ACCENT));
-            if btn.clicked() {
-                self.scan_all();
+        let any_busy = self.bulk_busy || self.pages.values().any(|p| p.busy);
+        // Hero: one number, one action.
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.totals.is_empty() {
+                ui.label(egui::RichText::new("Ready to check your Mac").size(22.0).strong());
+                ui.label(
+                    egui::RichText::new("One pass over every module. Nothing changes until you review and confirm.")
+                        .weak(),
+                );
+            } else {
+                ui.label(egui::RichText::new(fmt_bytes(bytes)).size(44.0).strong());
+                ui.label(egui::RichText::new(format!("can be reclaimed across {n} items")).weak());
             }
-            if self.bulk_busy {
-                ui.spinner();
-            }
-        });
-        ui.separator();
-        for (route, label, _) in Route::meta() {
-            if matches!(route, Route::SmartCare | Route::Welcome) {
-                continue;
-            }
-            let key = Self::key(*route);
-            let summary = match self.totals.get(&key) {
-                Some((c, b)) => format!("{c} items · {}", fmt_bytes(*b)),
-                None => "not scanned yet".into(),
-            };
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.strong(*label);
-                ui.label(egui::RichText::new(summary).weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Open").clicked() {
-                        self.route = *route;
+                let label = if any_busy { "Scanning…" } else if self.totals.is_empty() { "Scan" } else { "Scan again" };
+                if ui.add_enabled(!any_busy, primary_button(label)).clicked() {
+                    self.scan_all();
+                }
+            });
+        });
+        ui.add_space(14.0);
+        let mut open: Option<Route> = None;
+        let modules: [(Route, &str, &str); 5] = [
+            (Route::Cleanup, "Cleanup", "Caches and logs"),
+            (Route::Protection, "Protection", "Quarantine and daemon audit"),
+            (Route::Performance, "Performance", "Startup items"),
+            (Route::Applications, "Applications", "Leftover app data"),
+            (Route::Clutter, "My Clutter", "Old installers and large files"),
+        ];
+        let w = (ui.available_width() - 12.0) / 2.0;
+        egui::Grid::new("modules").spacing([12.0, 12.0]).show(ui, |ui| {
+            for (i, (route, label, blurb)) in modules.iter().enumerate() {
+                let summary = match self.totals.get(&Self::key(*route)) {
+                    Some((c, b)) => format!("{} · {c} items", fmt_bytes(*b)),
+                    None => "Not scanned".into(),
+                };
+                card_frame(ui).show(ui, |ui| {
+                    ui.set_width(w - 32.0);
+                    ui.label(egui::RichText::new(*label).size(17.0).strong());
+                    ui.label(egui::RichText::new(*blurb).weak());
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(summary).strong());
+                    ui.add_space(6.0);
+                    if ui.button("Review").clicked() {
+                        open = Some(*route);
                     }
                 });
-            });
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("More tools").weak());
+        ui.horizontal(|ui| {
+            for (route, label) in [
+                (Route::Privacy, "Privacy"),
+                (Route::Duplicates, "Duplicates"),
+                (Route::SpaceLens, "Space Lens"),
+            ] {
+                if ui.button(label).clicked() {
+                    open = Some(route);
+                }
+            }
+        });
+        if let Some(r) = open {
+            self.route = r;
         }
     }
 
@@ -876,23 +1014,57 @@ impl SweepApp {
         egui::SidePanel::left("nav")
             .resizable(false)
             .show(ctx, |ui| {
-                ui.heading("SweepMac");
-                ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
-                ui.separator();
-                for (route, label, sub) in Route::meta() {
-                    if *route == Route::Welcome && self.route != Route::Welcome {
-                        continue;
-                    }
-                    let resp = ui.selectable_label(self.route == *route, *label);
-                    if resp.clicked() {
-                        self.route = *route;
-                        // A fresh route gets a fresh chance: transient render
-                        // failures clear instead of bricking the session.
-                        self.update_failed = false;
-                    }
-                    ui.label(egui::RichText::new(*sub).small().weak());
-                    ui.add_space(2.0);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("SweepMac").size(20.0).strong());
+                ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
+                ui.add_space(10.0);
+                // Same five modules as the Smart Care cards, then the extra tools.
+                let groups: [(&str, &[Route]); 3] = [
+                    ("", &[Route::SmartCare]),
+                    (
+                        "MODULES",
+                        &[
+                            Route::Cleanup,
+                            Route::Protection,
+                            Route::Performance,
+                            Route::Applications,
+                            Route::Clutter,
+                        ],
+                    ),
+                    ("TOOLS", &[Route::Privacy, Route::Duplicates, Route::SpaceLens]),
+                ];
+                if self.route == Route::Welcome {
+                    ui.label(egui::RichText::new("Welcome").strong());
                 }
+                for (heading, routes) in groups {
+                    if !heading.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(heading).small().weak());
+                    }
+                    for route in routes {
+                        let label = Route::meta()
+                            .iter()
+                            .find(|(r, _, _)| r == route)
+                            .map(|(_, l, _)| *l)
+                            .unwrap_or("");
+                        // Result size next to the name once a scan has run.
+                        let text = match self.totals.get(&Self::key(*route)) {
+                            Some((_, b)) => format!("{label}   {}", fmt_bytes(*b)),
+                            None => label.to_string(),
+                        };
+                        let resp = ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::SelectableLabel::new(self.route == *route, text),
+                        );
+                        if resp.clicked() {
+                            self.route = *route;
+                            // A fresh route gets a fresh chance: transient render
+                            // failures clear instead of bricking the session.
+                            self.update_failed = false;
+                        }
+                    }
+                }
+                ui.add_space(12.0);
                 ui.separator();
                 // Start at login (user LaunchAgent — unsigned-friendly).
                 {
@@ -1017,8 +1189,21 @@ fn main() -> eframe::Result<()> {
     }
     eframe::run_native(
         "SweepMac",
-        eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(SweepApp::default()))),
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1040.0, 720.0])
+                .with_min_inner_size([820.0, 560.0]),
+            // No MSAA/depth/stencil: 2D UI on a retina panel doesn't need them
+            // and they cost GPU memory and battery.
+            multisampling: 0,
+            depth_buffer: 0,
+            stencil_buffer: 0,
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(SweepApp::default()))
+        }),
     )
 }
 

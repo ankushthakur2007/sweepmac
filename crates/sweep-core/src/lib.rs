@@ -83,6 +83,17 @@ pub struct CleanResult {
     pub failed: Vec<PathBuf>,
 }
 
+/// Mark the calling thread as background work: Darwin runs it on efficiency
+/// cores with throttled disk and CPU priority, so scans stay quiet on battery.
+/// No-op off macOS.
+pub fn background_thread() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // PRIO_DARWIN_THREAD with who=0 targets the current thread only.
+        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
+}
+
 /// Home dir, None if HOME missing/invalid.
 pub fn home() -> Option<PathBuf> {
     std::env::var("HOME")

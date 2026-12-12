@@ -6,6 +6,8 @@ use std::fs::File;
 use std::hash::Hasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use sweep_core::{home, is_protected, unselected, JunkItem, Progress, ScanOutcome, Scanner};
@@ -55,7 +57,7 @@ struct Cand {
 fn hash_file(path: &Path, full: bool) -> Option<u64> {
     let mut f = File::open(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     if full {
         loop {
             let n = f.read(&mut buf).ok()?;
@@ -174,14 +176,53 @@ pub fn scan_roots(roots: &[PathBuf], is_cancelled: &dyn Fn() -> bool) -> Vec<Jun
         by_size.entry(c.size).or_default().push(c);
     }
 
+    // Only groups with 2+ same-size files can hold duplicates.
+    let groups: Vec<&Vec<Cand>> = by_size.values().filter(|g| g.len() >= 2).collect();
+    let stop = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    // Hashing burns CPU as well as disk: fan out over a few cores. Workers
+    // poll `stop` because the caller's closure is not Sync; this thread relays
+    // cancellation into it.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 8)
+        .min(groups.len().max(1));
+    let results: Mutex<Vec<JunkItem>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                sweep_core::background_thread();
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= groups.len() || stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let found = process_group(groups[i], &stop);
+                    results.lock().unwrap().extend(found);
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        while finished.load(Ordering::SeqCst) < workers {
+            if is_cancelled() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    let mut out = results.into_inner().unwrap();
+    out.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+    out
+}
+
+/// Duplicates within one same-size group: prefix hash, full hash, revalidate,
+/// byte-verify. Returns early when `stop` is set.
+fn process_group(group: &[Cand], stop: &AtomicBool) -> Vec<JunkItem> {
+    let is_cancelled = || stop.load(Ordering::SeqCst);
     let mut out: Vec<JunkItem> = Vec::new();
-    for (_size, group) in by_size.iter() {
-        if is_cancelled() {
-            return out;
-        }
-        if group.len() < 2 {
-            continue;
-        }
+    for group in std::iter::once(group) {
         // Prefix hash.
         let mut by_prefix: BTreeMap<u64, Vec<&Cand>> = BTreeMap::new();
         for c in group {
@@ -259,7 +300,6 @@ pub fn scan_roots(roots: &[PathBuf], is_cancelled: &dyn Fn() -> bool) -> Vec<Jun
             }
         }
     }
-    out.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
     out
 }
 

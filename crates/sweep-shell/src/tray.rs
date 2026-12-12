@@ -303,6 +303,7 @@ pub fn mount() -> bool {
         // Generation guard: remounting (icon toggle) retires older threads.
         let gen = MOUNT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         thread::spawn(move || {
+            sweep_core::background_thread();
             let mut sampler = Sampler::new();
             loop {
                 if MOUNT_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -313,6 +314,7 @@ pub fn mount() -> bool {
             }
         });
         thread::spawn(move || {
+            sweep_core::background_thread();
             while rx_scan.recv().is_ok() {
                 let _ = tx_label.send("Scanning…".into());
                 let mut all = Vec::new();

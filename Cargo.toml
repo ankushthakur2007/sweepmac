@@ -1,3 +1,10 @@
 [workspace]
 members = ["crates/sweep-core", "crates/sweep-scanners", "crates/sweep-shell", "crates/sweep-helper", "crates/sweep-health"]
 resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# panic stays "unwind": the UI catches render panics instead of aborting.

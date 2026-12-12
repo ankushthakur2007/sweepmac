@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 trash = "5"
 walkdir = "2"
+libc = "0.2"
