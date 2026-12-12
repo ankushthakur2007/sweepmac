@@ -1,6 +1,6 @@
-# Builds SweepMac.app + SweepMac-<ver>.dmg and attaches the DMG to a *draft* GitHub release. Drafts are not
-# returned by /releases/latest, so the in-app updater ignores the release until
-# you edit the notes and press Publish.
+# Builds SweepMac.app + SweepMac-<ver>.dmg and attaches the DMG to a published GitHub release with
+# auto-generated notes. Once published it is returned by /releases/latest, so
+# the in-app updater offers it immediately.
 #
 # It runs when a version tag (v0.2.9, ...) is pushed, and also automatically
 # when a push to master changes the version in packaging/Info.plist or
@@ -11,7 +11,7 @@
 # Release steps:
 #   1. Bump packaging/Info.plist (both version keys), crates/sweep-shell/Cargo.toml
 #      and Cargo.lock, and push to master. (Or tag by hand: git tag v0.2.9 && git push origin v0.2.9)
-#   2. Review the draft release on GitHub, write notes, publish.
+#   2. The release is published automatically; edit its notes on GitHub if wanted.
 name: Release
 
 on:
@@ -174,11 +174,10 @@ jobs:
             # Release already made by hand: replace the asset, keep its notes.
             gh release upload "$TAG" "$DMG" --clobber
           else
-            printf '%s\n\n%s\n\n%s\n' \
-              "_Write release notes, then publish._" \
+            printf '%s\n\n%s\n' \
               "SHA256: $SHA" \
               "Ad-hoc signed, not notarized. On first launch, right-click SweepMac and choose Open." \
               > notes.md
-            gh release create "$TAG" "$DMG" --draft --verify-tag \
+            gh release create "$TAG" "$DMG" --verify-tag --generate-notes \
               --title "SweepMac $TAG" --notes-file notes.md
           fi
