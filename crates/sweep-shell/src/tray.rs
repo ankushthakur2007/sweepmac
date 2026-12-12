@@ -326,13 +326,15 @@ pub fn mount() -> bool {
             }
         });
 
-        // 1s UI timer on CommonModes: fires even while the menu is open.
+        // 2s UI timer on CommonModes: fires even while the menu is open. The
+        // tolerance lets macOS batch wakeups with other timers.
         let timer: id = msg_send![class!(NSTimer),
-            timerWithTimeInterval: 1.0
+            timerWithTimeInterval: 2.0
             target: target
             selector: sel!(doTick:)
             userInfo: nil
             repeats: YES];
+        let _: () = msg_send![timer, setTolerance: 1.0f64];
         let runloop: id = msg_send![class!(NSRunLoop), currentRunLoop];
         let _: () = msg_send![runloop, addTimer: timer forMode: nsstring("kCFRunLoopCommonModes")];
         TRAY_TIMER = timer;

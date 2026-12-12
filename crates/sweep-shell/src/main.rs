@@ -1035,7 +1035,7 @@ impl SweepApp {
             }
         }
         if self.pages.values().any(|p| p.busy) {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         egui::SidePanel::left("nav")
@@ -1180,7 +1180,7 @@ impl SweepApp {
                             self.update_msg = Some(m.clone());
                             self.update_busy = false;
                         } else {
-                            ctx.request_repaint();
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
                         }
                     }
                 }

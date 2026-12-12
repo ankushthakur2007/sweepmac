@@ -309,7 +309,7 @@ pub struct Sampler {
     net: (Option<u64>, Option<u64>),
 }
 
-pub const TICK_SECS: u64 = 2;
+pub const TICK_SECS: u64 = 5;
 pub const BATTERY_SECS: u64 = 60;
 pub const THERMAL_SECS: u64 = 60;
 pub const BT_SECS: u64 = 120;
