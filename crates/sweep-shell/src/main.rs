@@ -7,7 +7,7 @@ use std::thread;
 
 use eframe::egui;
 use sweep_core::{
-    fmt_bytes, ignore, snapshot, trash_paths, CleanResult, JunkItem, Progress, ScanStatus,
+    fmt_bytes, ignore, report, snapshot, trash_paths, CleanResult, JunkItem, Progress, ScanStatus,
 };
 
 mod loginitems;
@@ -92,62 +92,16 @@ impl ModulePage {
                     Ok(msg) => match msg {
                         WorkerMsg::Progress(p) => self.progress = p,
                         WorkerMsg::Done(items, status) => {
-                            let ignored = ignore::load();
-                            let items: Vec<JunkItem> = items
-                                .into_iter()
-                                .filter(|i| !ignore::is_ignored(&i.path, &ignored))
-                                .collect();
-                            let total: u64 = items.iter().map(|i| i.size).sum();
-                            self.status = match status {
-                                ScanStatus::Complete => {
-                                    if items.is_empty() {
-                                        "Scan complete — nothing found.".into()
-                                    } else {
-                                        format!(
-                                            "Found {} items ({})",
-                                            items.len(),
-                                            fmt_bytes(total)
-                                        )
-                                    }
-                                }
-                                ScanStatus::CompleteWithWarnings => {
-                                    let found = if items.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(
-                                            "Found {} items ({}) · ",
-                                            items.len(),
-                                            fmt_bytes(total)
-                                        )
-                                    };
-                                    format!("{found}Complete with warnings")
-                                }
-                                ScanStatus::LimitedByPermissions => "Limited by permissions".into(),
-                                ScanStatus::Cancelled => "Cancelled".into(),
-                                ScanStatus::Failed => "Failed".into(),
-                            };
+                            let items = report::drop_ignored(items, &ignore::load());
+                            self.status = report::done_status(status, &items);
                             self.items = items;
                             self.busy = false;
                             saw_terminal = true;
                             break;
                         }
                         WorkerMsg::Incomplete(items, reason) => {
-                            let ignored = ignore::load();
-                            let items: Vec<JunkItem> = items
-                                .into_iter()
-                                .filter(|i| !ignore::is_ignored(&i.path, &ignored))
-                                .collect();
-                            let n = items.len();
-                            let lower = reason.to_lowercase();
-                            self.status = if lower.contains("cancelled") {
-                                "Cancelled".into()
-                            } else if lower.contains("permission") {
-                                "Limited by permissions".into()
-                            } else if n == 0 {
-                                format!("Failed: {reason}")
-                            } else {
-                                format!("{n} found, but scan incomplete: {reason}")
-                            };
+                            let items = report::drop_ignored(items, &ignore::load());
+                            self.status = report::incomplete_status(&reason, items.len());
                             self.items = items;
                             self.busy = false;
                             saw_terminal = true;
@@ -157,24 +111,7 @@ impl ModulePage {
                             for e in &r.errors {
                                 eprintln!("clean error: {e}");
                             }
-                            if r.failed.is_empty() {
-                                if r.errors.is_empty() {
-                                    self.status =
-                                        "Moved to Trash. Undo from the Trash if needed.".into();
-                                } else {
-                                    self.status = format!(
-                                        "Finished with {} errors — press Scan to refresh.",
-                                        r.errors.len()
-                                    );
-                                }
-                                self.items.clear();
-                            } else {
-                                self.status = format!(
-                                    "Finished with {} errors — press Scan to refresh.",
-                                    r.errors.len()
-                                );
-                                self.items.retain(|i| r.failed.contains(&i.path));
-                            }
+                            self.status = report::apply_clean_result(&mut self.items, &r);
                             self.busy = false;
                             saw_terminal = true;
                             break;
@@ -237,10 +174,8 @@ impl ModulePage {
             let mut permission_errors: u64 = 0;
             for s in &scanners {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    incomplete_reason = Some(match incomplete_reason {
-                        Some(prev) => format!("{prev}; Cancelled"),
-                        None => "Cancelled".into(),
-                    });
+                    incomplete_reason =
+                        Some(report::join_reason(incomplete_reason, "Cancelled".into()));
                     break;
                 }
                 let tag = s.name().to_string();
@@ -261,30 +196,15 @@ impl ModulePage {
                     if r.to_lowercase().contains("permission") {
                         permission_errors += 1;
                     }
-                    incomplete_reason = Some(match incomplete_reason {
-                        Some(prev) => format!("{prev}; {r}"),
-                        None => r,
-                    });
+                    incomplete_reason = Some(report::join_reason(incomplete_reason, r));
                 }
             }
-            let cancelled = cancel.load(std::sync::atomic::Ordering::SeqCst)
-                || incomplete_reason
-                    .as_deref()
-                    .map(|r| r.to_lowercase().contains("cancelled"))
-                    .unwrap_or(false);
-            let status = if cancelled {
-                ScanStatus::Cancelled
-            } else if let Some(reason) = &incomplete_reason {
-                if reason.to_lowercase().contains("permission") {
-                    ScanStatus::LimitedByPermissions
-                } else {
-                    ScanStatus::Failed
-                }
-            } else if permission_errors > 0 {
-                ScanStatus::CompleteWithWarnings
-            } else {
-                ScanStatus::Complete
-            };
+            let cancelled = report::run_cancelled(
+                cancel.load(std::sync::atomic::Ordering::SeqCst),
+                incomplete_reason.as_deref(),
+            );
+            let status =
+                report::run_status(cancelled, incomplete_reason.as_deref(), permission_errors);
             // If cancelled, send Incomplete with "Cancelled" reason so pump
             // labels it Cancelled; otherwise preserve existing reason flow.
             match (cancelled, incomplete_reason) {
@@ -303,15 +223,12 @@ impl ModulePage {
     }
 
     fn clean(&mut self, disabler: Option<fn(&JunkItem) -> Result<String, String>>) {
-        let selected: Vec<JunkItem> = self.items.iter().filter(|i| i.selected).cloned().collect();
+        let selected = report::selected(&self.items);
         if selected.is_empty() {
             return;
         }
         // Pre-clean snapshot: never clean what we didn't record.
-        let snap_items: Vec<(std::path::PathBuf, u64, String)> = selected
-            .iter()
-            .map(|i| (i.path.clone(), i.size, i.category.clone()))
-            .collect();
+        let snap_items = report::snapshot_rows(&selected);
         if let Err(e) = snapshot::save(&snap_items) {
             self.status = format!("Snapshot failed ({e}) — clean aborted.");
             self.busy = false;
@@ -662,38 +579,22 @@ impl SweepApp {
         // Selection summary + select all/none.
         {
             let page = self.page_mut();
-            let sel: u64 = page
-                .items
-                .iter()
-                .filter(|i| i.selected)
-                .map(|i| i.size)
-                .sum();
+            let sel: u64 = report::selected_bytes(&page.items);
             ui.horizontal(|ui| {
                 ui.strong(format!("Selected: {}", fmt_bytes(sel)));
                 if ui.small_button("All").clicked() {
-                    for i in &mut page.items {
-                        if i.selectable {
-                            i.selected = true;
-                        }
-                    }
+                    report::select_all(&mut page.items);
                 }
                 if ui.small_button("None").clicked() {
-                    for i in &mut page.items {
-                        i.selected = false;
-                    }
+                    report::select_none(&mut page.items);
                 }
             });
         }
         ui.add_space(4.0);
 
         // Grouped list: category header + subtotal, rows with right-aligned sizes.
-        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        {
-            let page = self.page_mut();
-            for (idx, item) in page.items.iter().enumerate() {
-                groups.entry(item.category.clone()).or_default().push(idx);
-            }
-        }
+        let groups: BTreeMap<String, Vec<usize>> =
+            report::group_by_category(&self.page_mut().items);
         if groups.is_empty() && !self.page_mut().busy {
             ui.label(egui::RichText::new(
                 "Nothing here yet. Press Scan — results appear grouped by source, biggest first.",
@@ -730,14 +631,7 @@ impl SweepApp {
             }
         });
         // Drop ignored rows (persisted above); descending keeps indices valid.
-        ignored_drop.sort_unstable();
-        ignored_drop.dedup();
-        for &k in ignored_drop.iter().rev() {
-            let page = self.page_mut();
-            if k < page.items.len() {
-                page.items.remove(k);
-            }
-        }
+        report::remove_rows(&mut self.page_mut().items, ignored_drop);
     }
 
     fn scan_all(&mut self) {

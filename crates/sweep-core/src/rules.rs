@@ -564,4 +564,262 @@ mod tests {
         // ensure load() doesn't panic even if no home
         let _ = Rules::load();
     }
+
+    // ---- safety-rule invariants on the shipped rules file ----
+
+    fn raw_rules(s: &str) -> Vec<Rule> {
+        Rules::from_str(s).unwrap().rules
+    }
+
+    #[test]
+    fn embedded_rule_ids_are_unique_and_nonempty() {
+        let rules = raw_rules(EMBEDDED);
+        let mut ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.iter().all(|i| !i.is_empty()));
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate rule id");
+    }
+
+    #[test]
+    fn embedded_only_safe_rules_are_preselected() {
+        for r in raw_rules(EMBEDDED) {
+            if r.preselected {
+                assert_eq!(
+                    r.confidence,
+                    Confidence::Safe,
+                    "{} preselected but not safe",
+                    r.id
+                );
+            }
+            if r.confidence != Confidence::Safe {
+                assert!(
+                    !r.preselected,
+                    "{} is {:?} but preselected",
+                    r.id, r.confidence
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_every_rule_has_paths_and_reason() {
+        for r in raw_rules(EMBEDDED) {
+            assert!(!r.paths.is_empty(), "{} has no paths", r.id);
+            assert!(!r.reason.trim().is_empty(), "{} has no reason", r.id);
+        }
+    }
+
+    #[test]
+    fn embedded_rule_paths_are_home_relative_or_absolute() {
+        for r in raw_rules(EMBEDDED) {
+            for p in &r.paths {
+                assert!(p.starts_with("~/") || p.starts_with('/'), "{}: {p}", r.id);
+                assert!(!p.contains(".."), "{}: {p} has ..", r.id);
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_no_rule_targets_a_protected_prefix() {
+        let home = tmpdir();
+        let r = Rules::from_str(EMBEDDED).unwrap().with_home(home.clone());
+        for rule in &r.rules {
+            for raw in &rule.paths {
+                let p = PathBuf::from(r.expand(raw, &None));
+                assert!(
+                    r.is_safe(&p),
+                    "rule {} path {raw} is under a protected prefix",
+                    rule.id
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn embedded_protects_core_system_roots() {
+        let r = Rules::from_str(EMBEDDED).unwrap();
+        for p in [
+            "/System",
+            "/System/Library/CoreServices",
+            "/private/var/folders/x",
+            "/bin/sh",
+            "/sbin/launchd",
+            "/usr",
+            "/usr/local/bin/brew",
+            "/var/db/receipts",
+            "/dev/null",
+            "/Volumes/External/file",
+        ] {
+            assert!(!r.is_safe(Path::new(p)), "{p} must be protected");
+        }
+    }
+
+    #[test]
+    fn embedded_never_preselects_apple_bundles() {
+        let r = Rules::from_str(EMBEDDED).unwrap();
+        assert!(r.never_preselect("com.apple.Safari"));
+        assert!(r.never_preselect("com.apple.mail"));
+        assert!(!r.never_preselect("com.google.Chrome"));
+    }
+
+    #[test]
+    fn embedded_review_rules_cover_risky_data() {
+        let home = tmpdir();
+        let r = Rules::from_str(EMBEDDED).unwrap().with_home(home.clone());
+        let docker = home.join("Library/Containers/com.docker.docker/Data/vms/0/disk.raw");
+        assert_eq!(r.confidence(&docker), Some(Confidence::Review));
+        assert_eq!(
+            r.confidence(Path::new("/Library/Caches/com.apple.x")),
+            Some(Confidence::Review)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    // ---- matching semantics ----
+
+    const SMALL: &str = r#"{
+        "version": "2.3",
+        "rules": [
+            {"id": "app", "paths": ["~/Library/Caches/App"], "confidence": "SAFE",
+             "preselected": true, "reason": "app cache",
+             "protected_descendants": ["~/Library/Caches/App/keep"]},
+            {"id": "weird", "paths": ["~/x"], "confidence": "nonsense"},
+            {"id": "tilde", "paths": ["~"], "confidence": "review", "reason": "home"}
+        ],
+        "protected_prefixes": ["/Protected/", "~/Precious"],
+        "never_preselect_contains": ["com.apple."]
+    }"#;
+
+    #[test]
+    fn prefix_match_respects_path_boundaries() {
+        let r = Rules::from_str(SMALL)
+            .unwrap()
+            .with_home(PathBuf::from("/h"));
+        assert!(!r.is_safe(Path::new("/Protected")));
+        assert!(!r.is_safe(Path::new("/Protected/")));
+        assert!(!r.is_safe(Path::new("/Protected/a/b")));
+        assert!(
+            r.is_safe(Path::new("/ProtectedX")),
+            "sibling with shared prefix is not protected"
+        );
+        assert!(r.is_safe(Path::new("/Protecte")));
+    }
+
+    #[test]
+    fn protected_prefix_with_tilde_expands_to_home() {
+        let r = Rules::from_str(SMALL)
+            .unwrap()
+            .with_home(PathBuf::from("/h"));
+        assert!(!r.is_safe(Path::new("/h/Precious")));
+        assert!(!r.is_safe(Path::new("/h/Precious/photo.jpg")));
+        assert!(r.is_safe(Path::new("/h/PreciousNot")));
+        // Explicit home argument wins over the stored one.
+        assert!(r.is_safe_with_home(Path::new("/h/Precious"), &Some(PathBuf::from("/other"))));
+        assert!(!r.is_safe_with_home(Path::new("/other/Precious"), &Some(PathBuf::from("/other"))));
+    }
+
+    #[test]
+    fn protected_descendants_block_inside_a_safe_rule() {
+        let r = Rules::from_str(SMALL)
+            .unwrap()
+            .with_home(PathBuf::from("/h"));
+        let cache = Path::new("/h/Library/Caches/App/tmp");
+        let keep = Path::new("/h/Library/Caches/App/keep/state.db");
+        assert!(r.is_safe(cache));
+        assert!(!r.is_safe(keep));
+        assert!(!r.is_safe(Path::new("/h/Library/Caches/App/keep")));
+        // Confidence still reports the owning rule; is_safe is the veto.
+        assert_eq!(r.confidence(keep), Some(Confidence::Safe));
+    }
+
+    #[test]
+    fn confidence_parse_is_case_insensitive_and_defaults_informational() {
+        assert_eq!(Confidence::from_str("Safe"), Some(Confidence::Safe));
+        assert_eq!(Confidence::from_str("REVIEW"), Some(Confidence::Review));
+        assert_eq!(Confidence::from_str("bogus"), None);
+        for c in [
+            Confidence::Safe,
+            Confidence::Review,
+            Confidence::Informational,
+        ] {
+            assert_eq!(Confidence::from_str(c.as_str()), Some(c));
+        }
+        let r = Rules::from_str(SMALL)
+            .unwrap()
+            .with_home(PathBuf::from("/h"));
+        assert_eq!(
+            r.confidence(Path::new("/h/x/y")),
+            Some(Confidence::Informational)
+        );
+        assert_eq!(r.version_str(), "2.3");
+        assert_eq!(r.rules_count(), 3);
+    }
+
+    #[test]
+    fn first_matching_rule_wins_and_trailing_slash_ignored() {
+        let r = Rules::from_str(SMALL)
+            .unwrap()
+            .with_home(PathBuf::from("/h"));
+        // "app" is listed before the catch-all "~" rule.
+        assert_eq!(
+            r.reason(Path::new("/h/Library/Caches/App/")),
+            Some("app cache")
+        );
+        assert_eq!(r.reason(Path::new("/h/Documents")), Some("home"));
+        assert_eq!(r.confidence(Path::new("/h")), Some(Confidence::Review));
+        assert_eq!(r.confidence(Path::new("/elsewhere")), None);
+    }
+
+    #[test]
+    fn missing_fields_take_conservative_defaults() {
+        let r = Rules::from_str(r#"{"rules":[{"id":"bare"}]}"#).unwrap();
+        assert_eq!(r.version, "1.0");
+        let rule = &r.rules[0];
+        assert!(!rule.preselected, "preselected defaults to false");
+        assert_eq!(rule.confidence, Confidence::Informational);
+        assert!(rule.paths.is_empty());
+    }
+
+    #[test]
+    fn malformed_json_is_rejected() {
+        for bad in [
+            "",
+            "[]",
+            "\"str\"",
+            "{",
+            r#"{"rules": [}"#,
+            r#"{"a" 1}"#,
+            r#"{"a": "unterminated}"#,
+            r#"{"a": tru}"#,
+            r#"{"a": "\q"}"#,
+        ] {
+            assert!(Rules::from_str(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn json_parser_handles_escapes_numbers_and_null() {
+        let r = Rules::from_str(
+            r#"{"version":"v\"1\"\u00e9","n":-1.5e3,"z":null,"rules":[
+                {"id":"e","paths":["/a\/b"],"reason":"tab\tnew\nline"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.version, "v\"1\"é");
+        assert_eq!(r.rules[0].paths, vec!["/a/b".to_string()]);
+        assert_eq!(r.rules[0].reason, "tab\tnew\nline");
+    }
+
+    #[test]
+    fn load_from_bad_or_missing_file_falls_back_to_empty_rules() {
+        let d = tmpdir();
+        let f = d.join("bad.json");
+        fs::write(&f, "{not json").unwrap();
+        let r = Rules::load_from(&f);
+        assert_eq!(r.rules_count(), 0);
+        assert_eq!(Rules::load_from(&d.join("missing.json")).rules_count(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
 }
